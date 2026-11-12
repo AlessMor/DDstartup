@@ -13,6 +13,7 @@ from src.physics.multispecies_injection import _compute_injection_rates_numba
 from src.registry.parameter_registry import (
     INJECTION_MODE_AUTO,
     INJECTION_MODE_CUSTOM,
+    INJECTION_MODE_DIRECT,
     INJECTION_MODE_TO_ID,
     SPECIES,
 )
@@ -501,6 +502,28 @@ def solve_multispecies_ode_system(
             if (total_density_feedback_tau <= 0.0) or (tau_p_val < total_density_feedback_tau):
                 total_density_feedback_tau = tau_p_val
 
+    # Storage gate of direct-mode, storage-fed species, switched by events.
+    # Gated in the RHS (`N_stor <= N_stor_min` -> no injection), the direct law
+    # parks storage exactly on that jump once it opens, and an implicit step
+    # straddling it can fail or leave tritium locked in storage, since every
+    # storage level above the gate is then an equilibrium. Instead each phase
+    # is integrated with the gate fixed -- closed: threshold +inf, open:
+    # threshold -inf -- and switches end the phase and restart the solve.
+    gated_species = [
+        isp for isp in range(N_SPECIES)
+        if inject_from_storage_arr[isp]
+        and idx_stor_arr[isp] >= 0
+        and injection_mode_arr[isp] == INJECTION_MODE_DIRECT
+    ]
+    gate_open = {isp: float(y0[idx_stor_arr[isp]]) > N_stor_min_arr[isp] for isp in gated_species}
+    gate_stor_min_arr = N_stor_min_arr.copy()
+
+    def _set_gate_thresholds() -> None:
+        for isp in gated_species:
+            gate_stor_min_arr[isp] = -np.inf if gate_open[isp] else np.inf
+
+    _set_gate_thresholds()
+
     control_t: list[float] = []
     control_ndot: list[np.ndarray] = []
     temperature_t: list[float] = []
@@ -634,7 +657,7 @@ def solve_multispecies_ode_system(
             tau_ifc_arr,
             tau_ofc_arr,
             lambda_arr,
-            N_stor_min_arr,
+            gate_stor_min_arr,
             Ndot_max_arr,
             inject_from_storage_arr,
             injection_mode_arr,
@@ -767,19 +790,61 @@ def solve_multispecies_ode_system(
         _event.direction = direction
         target_event_functions.append(_event)
 
+    def _gate_event(isp: int):
+        stor, ifc, n_min = idx_stor_arr[isp], idx_ifc_arr[isp], N_stor_min_arr[isp]
+        scale = max(abs(n_min), 1.0)
+
+        if gate_open[isp]:
+            def _close(_, y):
+                """Positive while storage is held at or above N_stor_min; crosses zero
+                only once storage is back at the threshold with a negative request."""
+                release = max(float(y[ifc]) / tau_ifc_arr[isp], 0.0) if (ifc >= 0 and np.isfinite(tau_ifc_arr[isp])) else 0.0
+                request = release - lambda_arr[isp] * float(y[stor])
+                return (float(y[stor]) - n_min) / scale + max(request, 0.0) * tau_ifc_arr[isp] / scale
+            _close.terminal, _close.direction = True, -1
+            return _close
+
+        def _open(_, y):
+            return (float(y[stor]) - n_min) / scale
+        _open.terminal, _open.direction = True, 1
+        return _open
+
     events_to_solve = target_event_functions + [_negative_event]
+    n_fixed_events = len(events_to_solve)
+    max_gate_switches = 1000
 
     try:
-        sol = solve_ivp(
-            fun=_ode_system,
-            t_span=(0.0, max_simulation_time),
-            y0=y0,
-            method=solver_method,
-            dense_output=False,
-            events=events_to_solve,
-            rtol=solver_rtol,
-            atol=solver_atol,
-        )
+        t_parts, y_parts = [], []
+        t_start, y_start = 0.0, y0
+        for _switch in range(max_gate_switches + 1):
+            gate_events = [_gate_event(isp) for isp in gated_species]
+            sol = solve_ivp(
+                fun=_ode_system,
+                t_span=(t_start, max_simulation_time),
+                y0=y_start,
+                method=solver_method,
+                dense_output=False,
+                events=events_to_solve + gate_events,
+                rtol=solver_rtol,
+                atol=solver_atol,
+            )
+            fixed_hit = any(sol.t_events[k].size > 0 for k in range(n_fixed_events))
+            switched = [isp for k, isp in enumerate(gated_species) if sol.t_events[n_fixed_events + k].size > 0]
+            t_parts.append(sol.t if not t_parts else sol.t[1:])
+            y_parts.append(sol.y if not y_parts else sol.y[:, 1:])
+            if fixed_hit or not switched or not sol.success:
+                break
+            k = gated_species.index(switched[0])
+            t_start = float(sol.t_events[n_fixed_events + k][0])
+            y_start = np.asarray(sol.y_events[n_fixed_events + k][0], dtype=float)
+            gate_open[switched[0]] = not gate_open[switched[0]]
+            _set_gate_thresholds()
+        else:
+            raise RuntimeError(f"storage gate switched more than {max_gate_switches} times")
+        sol.t = np.concatenate(t_parts)
+        sol.y = np.concatenate(y_parts, axis=1)
+        sol.t_events = sol.t_events[:n_fixed_events]
+        sol.y_events = sol.y_events[:n_fixed_events]
     except Exception as exc:  # Keep parametric sweeps alive by surfacing per case solver crashes as normal errors.
         return {
             "t_startup": np.inf,

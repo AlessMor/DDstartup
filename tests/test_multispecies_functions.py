@@ -1225,3 +1225,48 @@ def test_external_mix_injection_does_not_drain_storage_for_opted_out_species():
     n_stor_he3 = np.asarray(result["N_stor_He3"], dtype=float)
     assert float(np.nanmax(np.abs(n_stor_d))) < 1.0
     assert float(np.nanmax(np.abs(n_stor_he3))) < 1.0
+
+
+def _tseeded_direct_case(rtol):
+    """Legacy-exact T-seeded case (D external AUTO, T direct from storage, no He, no T-T)."""
+    from src.registry.parameter_registry import SPECIES_MASS, lambda_T
+
+    V_plasma, T_i, n_tot, tau_p = 150.0, 10.0, 1.7e20, 0.75
+    r = dict(compute_reactivities_from_functions(T_i))
+    r["sigmav_TT"] = 0.0
+    cap = n_tot / (2 * tau_p) * V_plasma + 0.25 * n_tot**2 * r["sigmav_DT"] * V_plasma - 0.125 * n_tot**2 * r["sigmav_DD_p"] * V_plasma
+    n_stor_min = 0.001 / float(SPECIES_MASS["T"])
+    species = {
+        sp: {"tau_p": tau_p, "lambda_decay": 0.0, "tau_ifc": np.inf, "tau_ofc": np.inf, "N_stor_min": 0.0,
+             "Ndot_max": np.inf, "inject_from_storage": False, "injection_mode": "auto",
+             "enable_plasma_channel": sp in ("D", "T")}
+        for sp in SPECIES
+    }
+    species["T"].update(lambda_decay=float(lambda_T), tau_ifc=14400.0, tau_ofc=7200.0, N_stor_min=n_stor_min,
+                        Ndot_max=cap, inject_from_storage=True, injection_mode="direct")
+    initial = {sp: {"f_0": 1.0 if sp == "D" else 0.0, "N_ofc_0": 0.0, "N_ifc_0": 0.0, "N_stor_0": 0.0} for sp in SPECIES}
+    result = solve_multispecies_ode_system(
+        V_plasma=V_plasma, T_i=T_i, n_tot=n_tot, species_params=species, initial_conditions=initial,
+        TBR_DT=1.05, TBR_DDn=0.7, max_simulation_time=315360000.0, vector_length=100, reactivities=r,
+        target_conditions=[{"target_specie": "T", "metric": "fraction", "value": 0.5}],
+        solver_rtol=rtol, solver_atol=1e-3,
+    )
+    return result, n_stor_min
+
+
+def test_direct_storage_gate_is_tolerance_robust():
+    """Storage-fed direct injection must not depend on solver luck at the N_stor_min gate.
+
+    Gated inside the RHS, the direct law parks storage exactly on the jump and every
+    level above it is an equilibrium, so a step error could lock tritium in storage:
+    this case stopped 9.5% late at rtol=1e-6. Switching the gate by events holds
+    storage at the threshold and makes t_startup converge with the tolerance.
+    """
+    loose, n_stor_min = _tseeded_direct_case(1e-6)
+    tight, _ = _tseeded_direct_case(1e-9)
+    assert bool(loose["sol_success"]) and bool(tight["sol_success"])
+    assert loose["t_startup"] == pytest.approx(tight["t_startup"], rel=1e-4)
+    # Storage stays held at the threshold until the injection cap is reached.
+    n_stor = np.asarray(loose["N_stor_T"], dtype=float)
+    held = n_stor[np.asarray(loose["t"]) > 0.1 * loose["t_startup"]]
+    assert np.max(np.abs(held / n_stor_min - 1.0)) < 1e-3
