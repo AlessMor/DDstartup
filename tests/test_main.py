@@ -381,3 +381,66 @@ def test_tseeded_main_test_params(tmp_path, monkeypatch):
 	print("-" * 60)
 	print("✓ All t_startup values verified successfully!")
 	print("="*80)
+
+
+def test_tseeded_main_with_jit_enabled(tmp_path):
+	"""Run the T-seeded fixture with Numba JIT enabled and require every case to succeed.
+
+	conftest disables JIT for the whole session, so main() runs in a subprocess.
+	The preset once fed D from an empty storage and failed every case with a
+	NaN solver exception, with or without JIT.
+	"""
+	import os
+	import subprocess
+
+	repo_root = _find_repo_root()
+	outputs_dir = tmp_path / "outputs"
+	config_path = _write_parametric_config(
+		tmp_path / "config_tseeded_jit.yaml",
+		analysis_type="dd_startup_tseeded",
+		output_dir=outputs_dir,
+	)
+	params_path = repo_root / 'tests' / 'fixtures' / 'params_main_test.yaml'
+	env = dict(os.environ, NUMBA_DISABLE_JIT="0", NUMBA_CACHE_DIR=str(tmp_path / "numba"), PYTHONPATH=str(repo_root))
+	code = "import sys; import src.main as m; sys.argv = ['ddstartup', sys.argv[1], sys.argv[2]]; sys.exit(m.main())"
+	subprocess.run(
+		[sys.executable, "-c", code, str(params_path), str(config_path)],
+		cwd=repo_root, env=env, check=True, capture_output=True, timeout=600,
+	)
+
+	h5_file = _latest_h5_in_dir(outputs_dir)
+	assert h5_file is not None, f"No HDF5 output file found in {outputs_dir}"
+	with h5py.File(h5_file, 'r') as f:
+		assert np.all(f['sol_success'][:]), f"failed cases: {f['error'][:]}"
+		assert np.all(np.isfinite(f['t_startup'][:]))
+
+
+def test_lump_main_with_jit_enabled(tmp_path):
+	"""Run the lump fixture with Numba JIT enabled and require every case to succeed.
+
+	The lump preset fed D from an empty storage (as T-seeded once did) and failed
+	every case with a NaN solver exception; conftest disables JIT, hence the subprocess.
+	"""
+	import os
+	import subprocess
+
+	repo_root = _find_repo_root()
+	outputs_dir = tmp_path / "outputs"
+	config_path = _write_parametric_config(
+		tmp_path / "config_lump_jit.yaml",
+		analysis_type="dd_startup_lump",
+		output_dir=outputs_dir,
+	)
+	params_path = repo_root / 'tests' / 'fixtures' / 'params_main_test.yaml'
+	env = dict(os.environ, NUMBA_DISABLE_JIT="0", NUMBA_CACHE_DIR=str(tmp_path / "numba"), PYTHONPATH=str(repo_root))
+	code = "import sys; import src.main as m; sys.argv = ['ddstartup', sys.argv[1], sys.argv[2]]; sys.exit(m.main())"
+	subprocess.run(
+		[sys.executable, "-c", code, str(params_path), str(config_path)],
+		cwd=repo_root, env=env, check=True, capture_output=True, timeout=600,
+	)
+
+	h5_file = _latest_h5_in_dir(outputs_dir)
+	assert h5_file is not None, f"No HDF5 output file found in {outputs_dir}"
+	with h5py.File(h5_file, 'r') as f:
+		assert np.all(f['sol_success'][:]), f"failed cases: {f['error'][:]}"
+		assert np.all(np.isfinite(f['t_startup'][:]))

@@ -22,6 +22,11 @@ analysis_types:
           f_0: 0.0
         He4:
           f_0: 0.0
+      # Lump startup (lump_functions): D is fed externally to hold n_D = n_tot - n_T,
+      # no T is injected, so storage only fills until the storage target, and the
+      # plasma carries neither He nor T-T burn.
+      disabled_reactivities:
+      - sigmav_TT
       species_params:
         D:
           enable_plasma_channel: true
@@ -30,12 +35,14 @@ analysis_types:
           lambda_decay: 0.0
           N_stor_min: 0.0
           Ndot_max: .inf
+          inject_from_storage: false
         T:
           enable_plasma_channel: true
+          injection_mode: "off"
         He3:
-          enable_plasma_channel: true
+          enable_plasma_channel: false
         He4:
-          enable_plasma_channel: true
+          enable_plasma_channel: false
   dd_startup_tseeded:
     defaults:
       targets:
@@ -54,6 +61,11 @@ analysis_types:
           f_0: 0.0
         He4:
           f_0: 0.0
+      # Reproduces the single-species T-seeded model (Tseeded_functions): D is
+      # fed externally to hold n_D = n_tot - n_T, T is fed from storage by the
+      # direct law, and the plasma carries neither He nor T-T burn.
+      disabled_reactivities:
+      - sigmav_TT
       species_params:
         D:
           enable_plasma_channel: true
@@ -62,12 +74,14 @@ analysis_types:
           lambda_decay: 0.0
           N_stor_min: 0.0
           Ndot_max: .inf
+          inject_from_storage: false
         T:
           enable_plasma_channel: true
+          injection_mode: direct
         He3:
-          enable_plasma_channel: true
+          enable_plasma_channel: false
         He4:
-          enable_plasma_channel: true
+          enable_plasma_channel: false
 
 dtypes:
 - float

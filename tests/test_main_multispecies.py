@@ -257,6 +257,7 @@ parameters:
       tau_ifc: {type: scalar, value: 14400, unit: s}
       tau_ofc: {type: scalar, value: 7200, unit: s}
       enable_plasma_channel: {type: scalar, value: true}
+      inject_from_storage: {type: scalar, value: false}
     T:
       f_0: {type: scalar, value: 0.0}
       tau_p: {type: scalar, value: 5.0, unit: s}
@@ -265,6 +266,7 @@ parameters:
       Ndot_max: {type: scalar, value: inf, unit: 1/s}
       N_stor_min: {type: scalar, value: 1.996731e23}
       enable_plasma_channel: {type: scalar, value: true}
+      injection_control: {mode: direct}
     He3:
       f_0: {type: scalar, value: 0.0}
       enable_plasma_channel: {type: scalar, value: false}

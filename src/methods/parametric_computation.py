@@ -149,6 +149,19 @@ def _compute_combination(
                     else:
                         species_params[sp][key] = float(value)
 
+            # Channels the preset's model leaves out are zeroed for both the
+            # solve and the derived power profiles.
+            disabled_raw = presets.get("disabled_reactivities", [])
+            if not isinstance(disabled_raw, list):
+                raise ValueError(f"solver_presets.disabled_reactivities must be a list for {analysis_type!r}")
+            if disabled_raw:
+                reactivities = dict(reactivities)
+                for ch_raw in disabled_raw:
+                    ch = str(ch_raw)
+                    if ch not in reactivities:
+                        raise ValueError(f"Unknown reactivity channel in solver_presets.disabled_reactivities: {ch!r}")
+                    reactivities[ch] = 0.0
+
         if reactivities is not None:
             sigmav_DD_p = float(reactivities["sigmav_DD_p"])
             sigmav_DT = float(reactivities["sigmav_DT"])
