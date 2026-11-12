@@ -87,7 +87,7 @@ def generate_trajectory(
 
 
 def compute_trajectory_worker(
-    args: Tuple[int, List[np.ndarray], List[str], List[str], str, Dict[str, Any], Dict[str, Tuple[float, float]], Dict]
+    args: Tuple[int, List[np.ndarray], List[str], List[str], str, Dict[str, Any], Dict[str, Tuple[float, float]], Dict, Dict[str, Any]]
 ) -> Dict[str, Any]:
     """
     Worker function to compute a single trajectory.
@@ -102,11 +102,12 @@ def compute_trajectory_worker(
             - config: Configuration dictionary with simulation parameters
             - param_ranges: Dictionary of parameter ranges {name: (min, max)}
             - reactivity_lookup: Pre-computed reactivity table
+            - fixed_params: Unsampled fields passed through at their single value
             
     Returns:
         Dictionary with elementary effects for each parameter
     """
-    traj_id, points, param_order, param_names, analysis_type, config, param_ranges, reactivity_lookup = args
+    traj_id, points, param_order, param_names, analysis_type, config, param_ranges, reactivity_lookup, fixed_params = args
 
     from src.methods.parametric_computation import _compute_combination
     
@@ -121,17 +122,15 @@ def compute_trajectory_worker(
         from src.registry.parameter_registry import ALLOWED_ANALYSIS_TYPES
         if analysis_type not in ALLOWED_ANALYSIS_TYPES:
             raise ValueError(f"Unsupported analysis_type for point evaluation: {analysis_type}")
-        params_dict = point_to_dict(point_array)
-        input_arrays_by_name = {
-            name: np.array([float(value)], dtype=float)
-            for name, value in params_dict.items()
-        }
-        input_arrays_flat = [input_arrays_by_name[name] for name in param_names]
-        shapes = np.ones(len(param_names), dtype=np.int64)
+        params_dict = dict(fixed_params)
+        params_dict.update(point_to_dict(point_array))
+        names = list(params_dict.keys())
+        input_arrays_flat = [np.asarray([params_dict[name]]) for name in names]
+        shapes = np.ones(len(names), dtype=np.int64)
         return _compute_combination(
             linear_index=0,
             input_arrays_flat=input_arrays_flat,
-            param_names=param_names,
+            param_names=names,
             param_shapes_array=shapes,
             output_vector_length=int(config["vector_length"]),
             targets=config.get("targets"),
@@ -227,14 +226,10 @@ def run_elementary_effects_analysis(
     if analysis_type not in ALLOWED_ANALYSIS_TYPES:
         raise ValueError(f"Unknown analysis type: {analysis_type}")
     
-    # Prepare parameter names and ranges
-    param_names = list(input_data.keys())
-    param_ranges = {}
-    for name, values in input_data.items():
-        if len(values) > 0:
-            param_ranges[name] = (float(np.min(values)), float(np.max(values)))
-        else:
-            raise ValueError(f"Parameter {name} has no values")
+    # Prepare parameter names and ranges: only varying numeric fields are sampled
+    from src.methods.sobol_computation import split_sampled_parameters
+    param_ranges, fixed_params = split_sampled_parameters(input_data)
+    param_names = list(param_ranges.keys())
     
     num_params = len(param_names)
     total_evaluations = num_trajectories * (num_params + 1)
@@ -270,10 +265,12 @@ def run_elementary_effects_analysis(
         points, param_order = generate_trajectory(param_ranges, perturbation_perc=perturbation_perc, seed=traj_id)
         trajectories.append((traj_id, points, param_order))
         
-        # Extract T_i values (T_i is always index 1 in param_names)
-        T_i_idx = param_names.index('T_i')
-        for point in points:
-            all_Ti_values.add(point[T_i_idx])
+        if 'T_i' in param_names:
+            T_i_idx = param_names.index('T_i')
+            for point in points:
+                all_Ti_values.add(point[T_i_idx])
+        else:
+            all_Ti_values.add(float(fixed_params['T_i']))
     
     unique_Ti = np.array(sorted(all_Ti_values))
     reactivity_lookup = ReactivityLookupTable(unique_Ti).to_dict()
@@ -288,7 +285,7 @@ def run_elementary_effects_analysis(
     
     trajectory_args = []
     for traj_id, points, param_order in trajectories:
-        trajectory_args.append((traj_id, points, param_order, param_names, analysis_type, config, param_ranges, reactivity_lookup))
+        trajectory_args.append((traj_id, points, param_order, param_names, analysis_type, config, param_ranges, reactivity_lookup, fixed_params))
     
     # Compute trajectories in parallel with dynamic work queue
     if verbose:

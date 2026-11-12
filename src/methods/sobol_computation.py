@@ -18,7 +18,7 @@ Computer Physics Communications, 181(2), 259-270.
 
 import h5py
 import numpy as np
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, List, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from tqdm import tqdm
 import time
@@ -26,6 +26,45 @@ from pathlib import Path
 from SALib.sample import saltelli
 from SALib.analyze import sobol
 from src.utils.reactivity_lookup import ReactivityLookupTable
+
+
+def split_sampled_parameters(input_data: Dict[str, np.ndarray]) -> Tuple[Dict[str, Tuple[float, float]], Dict[str, Any]]:
+    """Split input fields into sampled ranges and fixed values.
+
+    Only numeric (non-boolean) fields whose values span a range are sampled; every
+    other field -- constants, booleans, strings such as ``injection_mode``,
+    custom-function handles -- is passed through at its single value.
+
+    Returns:
+        ``(param_ranges, fixed_params)``: ``{name: (min, max)}`` for the sampled
+        fields and ``{name: value}`` for the rest.
+    """
+    param_ranges: Dict[str, Tuple[float, float]] = {}
+    fixed_params: Dict[str, Any] = {}
+    for name, values in input_data.items():
+        arr = np.asarray(values)
+        if arr.size == 0:
+            raise ValueError(f"Parameter {name} has no values")
+        numeric = np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.bool_)
+        if numeric and float(np.min(arr)) < float(np.max(arr)):
+            param_ranges[name] = (float(np.min(arr)), float(np.max(arr)))
+        else:
+            if arr.size > 1 and not numeric and len({repr(v) for v in arr.ravel()}) > 1:
+                raise ValueError(f"Parameter {name} varies but is not numeric; it cannot be sampled")
+            value = arr.ravel()[0]
+            fixed_params[name] = value.item() if isinstance(value, np.generic) else value
+    if not param_ranges:
+        raise ValueError("No varying numeric parameter to sample")
+    return param_ranges, fixed_params
+
+
+def sampled_unique_values(name: str, samples: np.ndarray, param_names: List[str], fixed_params: Dict[str, Any]) -> np.ndarray:
+    """Unique values of ``name`` across the samples (or its fixed value)."""
+    if name in param_names:
+        return np.unique(np.asarray(samples[:, param_names.index(name)], dtype=float))
+    if name in fixed_params:
+        return np.asarray([float(fixed_params[name])])
+    raise ValueError(f"Parameter {name!r} is required to build the reactivity lookup table")
 
 
 def generate_sobol_samples(
@@ -86,7 +125,7 @@ def compute_sample_worker(args):
             raise ValueError(f"Unsupported analysis_type for point evaluation: {analysis_type}")
 
         input_arrays_by_name = {
-            name: np.array([float(value)], dtype=float)
+            name: np.asarray([value])
             for name, value in params_dict.items()
         }
         param_names = list(input_arrays_by_name.keys())
@@ -187,15 +226,10 @@ def run_sobol_analysis(
     n_jobs = config.get('n_jobs', 11)
     output_metrics = config.get('output_metrics', ['t_startup', 'unrealized_gains'])
     
-    # Prepare parameter ranges
-    param_names = list(input_data.keys())
-    param_ranges = {}
-    for name, values in input_data.items():
-        if len(values) > 0:
-            param_ranges[name] = (float(np.min(values)), float(np.max(values)))
-        else:
-            raise ValueError(f"Parameter {name} has no values")
-    
+    # Prepare parameter ranges: only varying numeric fields are sampled
+    param_ranges, fixed_params = split_sampled_parameters(input_data)
+    param_names = list(param_ranges.keys())
+
     n_params = len(param_names)
     # SALib with calc_second_order=False uses N × (k + 2) samples
     total_evaluations = n_samples * (n_params + 2)
@@ -222,10 +256,7 @@ def run_sobol_analysis(
     
     samples, problem = generate_sobol_samples(param_ranges, n_samples, seed=seed)
     
-    if "T_i" not in param_names:
-        raise ValueError("Sobol analysis requires parameter 'T_i' to build reactivity lookup table")
-    T_i_idx = param_names.index("T_i")
-    unique_T_i = np.unique(np.asarray(samples[:, T_i_idx], dtype=float))
+    unique_T_i = sampled_unique_values("T_i", samples, param_names, fixed_params)
     if verbose:
         print(f"Building reactivity lookup table for {len(unique_T_i)} unique T_i values...")
     reactivity_lookup = ReactivityLookupTable(unique_T_i).to_dict()
@@ -238,12 +269,14 @@ def run_sobol_analysis(
     # Create a config dict with necessary parameters for T-seeded
     eval_config = {
         'max_simulation_time': config['max_simulation_time'],
-        'vector_length': config['vector_length']
+        'vector_length': config['vector_length'],
+        'targets': config.get('targets'),
     }
-    
-    # Create parameter dictionaries for each sample
+
+    # Create parameter dictionaries for each sample (fixed fields pass through unchanged)
     for sample_id, sample_row in enumerate(samples):
-        params_dict = {name: float(val) for name, val in zip(param_names, sample_row)}
+        params_dict = dict(fixed_params)
+        params_dict.update({name: float(val) for name, val in zip(param_names, sample_row)})
         all_samples.append((sample_id, params_dict, analysis_type, eval_config, reactivity_lookup))
     
     # Compute all samples in parallel
