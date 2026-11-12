@@ -340,7 +340,7 @@ def save_sensitivity_data_to_csv(
         
         summary_rows.append({
             'parameter': name,
-            'parameter_latex': _get_latex_name(name),
+            'parameter_latex': get_symbol(name),
             'mu': mu,
             'mu_star': mu_star,
             'sigma': sigma,
